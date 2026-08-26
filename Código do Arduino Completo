@@ -1,0 +1,1791 @@
+#include <Servo.h>
+#include <string.h>
+#include <stdlib.h>
+
+// ============================================================================
+// WAKANDA MAX - OBR 2026
+// ============================================================================
+
+// ============================================================================
+// CONFIGURAÇÕES
+// ============================================================================
+
+const unsigned long BAUDRATE = 9600;
+
+// Velocidade de seguimento
+int velocidadeBase = 160;
+
+// Ganho proporcional
+const float KP = 0.55;
+
+// Segurança:
+// se o Raspberry parar de enviar comandos contínuos,
+// os motores param.
+const unsigned long TIMEOUT_SERIAL_MS = 700;
+
+
+// ============================================================================
+// AJUSTES DE ARENA
+// ============================================================================
+
+// CURVAS
+const int VELOCIDADE_GIRO = 110;
+
+// Calibrar manualmente na arena
+unsigned long TEMPO_GIRO_90_MS = 600;
+
+
+// GAP
+const int VELOCIDADE_GAP = 150;
+unsigned long TEMPO_GAP_MS = 400;
+
+
+// RÉ
+const int VELOCIDADE_RE = 130;
+unsigned long TEMPO_RE_MS = 300;
+
+
+// TESTE
+const int VELOCIDADE_TESTE = 90;
+
+
+// ============================================================================
+// DRIVER 1 - TRASEIROS
+// ============================================================================
+
+// --------------------------------------------------------------------------
+// TRASEIRO ESQUERDO
+// --------------------------------------------------------------------------
+
+const int EN_TE  = 3;
+const int IN1_TE = 2;
+const int IN2_TE = 4;
+
+
+// --------------------------------------------------------------------------
+// TRASEIRO DIREITO
+// --------------------------------------------------------------------------
+
+const int EN_TD  = 5;
+const int IN1_TD = 7;
+const int IN2_TD = 8;
+
+
+// ============================================================================
+// DRIVER 2 - DIANTEIROS
+// ============================================================================
+
+// --------------------------------------------------------------------------
+// DIANTEIRO ESQUERDO
+//
+// TESTE FÍSICO CONFIRMOU:
+// EN6 / D12 / A2 = DIANTEIRO ESQUERDO
+// --------------------------------------------------------------------------
+
+const int EN_DE  = 6;
+const int IN1_DE = 12;
+const int IN2_DE = A2;
+
+// --------------------------------------------------------------------------
+// DIANTEIRO DIREITO
+//
+// TESTE FÍSICO CONFIRMOU:
+// EN11 / A0 / A1 = DIANTEIRO DIREITO
+// --------------------------------------------------------------------------
+
+const int EN_DD  = 11;
+const int IN1_DD = A0;
+const int IN2_DD = A1;
+
+
+// ============================================================================
+// SERVOS
+// ============================================================================
+
+const int PINO_SERVO_BRACO = 10;
+const int PINO_SERVO_MAO   = A3;
+
+Servo servoBraco;
+Servo servoMao;
+
+
+// ============================================================================
+// POSIÇÕES DA GARRA
+// ============================================================================
+
+const int BRACO_CIMA     = 180;
+const int BRACO_BAIXO    = 60;
+const int BRACO_DESPEJO  = 90;
+
+const int MAO_ABERTA  = 0;
+const int MAO_FECHADA = 110;
+
+
+// ============================================================================
+// SERIAL
+// ============================================================================
+
+char bufferSerial[64];
+
+uint8_t indiceSerial = 0;
+
+unsigned long ultimoComandoContinuo = 0;
+
+bool controleContinuoAtivo = false;
+
+
+// ============================================================================
+// CONTROLE INDIVIDUAL DE MOTOR
+
+// IN1 LOW  + IN2 HIGH = FRENTE
+// IN1 HIGH + IN2 LOW  = RÉ
+//
+// velocidade > 0 = frente
+// velocidade < 0 = ré
+// velocidade = 0 = parado
+// ============================================================================
+
+void controlarMotor(
+  int en,
+  int in1,
+  int in2,
+  int velocidade
+) {
+
+  velocidade = constrain(
+    velocidade,
+    -255,
+    255
+  );
+
+
+  // --------------------------------------------------------------------------
+  // FRENTE
+  // --------------------------------------------------------------------------
+
+  if (velocidade > 0) {
+
+    digitalWrite(
+      in1,
+      LOW
+    );
+
+    digitalWrite(
+      in2,
+      HIGH
+    );
+
+    analogWrite(
+      en,
+      velocidade
+    );
+  }
+
+
+  // --------------------------------------------------------------------------
+  // RÉ
+  // --------------------------------------------------------------------------
+
+  else if (velocidade < 0) {
+
+    digitalWrite(
+      in1,
+      HIGH
+    );
+
+    digitalWrite(
+      in2,
+      LOW
+    );
+
+    analogWrite(
+      en,
+      -velocidade
+    );
+  }
+
+
+  // --------------------------------------------------------------------------
+  // PARADO
+  // --------------------------------------------------------------------------
+
+  else {
+
+    analogWrite(
+      en,
+      0
+    );
+
+    digitalWrite(
+      in1,
+      LOW
+    );
+
+    digitalWrite(
+      in2,
+      LOW
+    );
+  }
+}
+
+
+// ============================================================================
+// LADO ESQUERDO
+//
+// TE + DE
+// ============================================================================
+
+void ladoEsquerdo(
+  int velocidade
+) {
+
+  // Traseiro esquerdo
+
+  controlarMotor(
+    EN_TE,
+    IN1_TE,
+    IN2_TE,
+    velocidade
+  );
+
+
+  // Dianteiro esquerdo
+
+  controlarMotor(
+    EN_DE,
+    IN1_DE,
+    IN2_DE,
+    velocidade
+  );
+}
+
+
+// ============================================================================
+// LADO DIREITO
+//
+// TD + DD
+// ============================================================================
+
+void ladoDireito(
+  int velocidade
+) {
+
+  // Traseiro direito
+
+  controlarMotor(
+    EN_TD,
+    IN1_TD,
+    IN2_TD,
+    velocidade
+  );
+
+
+  // Dianteiro direito
+
+  controlarMotor(
+    EN_DD,
+    IN1_DD,
+    IN2_DD,
+    velocidade
+  );
+}
+
+
+// ============================================================================
+// PARAR MOTORES
+// ============================================================================
+
+void pararMotores() {
+
+  ladoEsquerdo(0);
+
+  ladoDireito(0);
+}
+
+
+// ============================================================================
+// MOVIMENTO POR TEMPO
+// ============================================================================
+
+void moverPorTempo(
+  int velocidadeEsq,
+  int velocidadeDir,
+  unsigned long tempo
+) {
+
+  ladoEsquerdo(
+    velocidadeEsq
+  );
+
+
+  ladoDireito(
+    velocidadeDir
+  );
+
+
+  delay(
+    tempo
+  );
+
+
+  pararMotores();
+}
+
+
+// ============================================================================
+// MOVIMENTO RETO
+// ============================================================================
+
+void moverReto(
+  int velocidade,
+  unsigned long tempo
+) {
+
+  moverPorTempo(
+    velocidade,
+    velocidade,
+    tempo
+  );
+}
+
+
+// ============================================================================
+// SEGUIMENTO DIFERENCIAL
+//
+// Raspberry:
+// S,desvio
+//
+// Exemplos:
+//
+// S,0
+// S,30
+// S,-30
+//
+// ============================================================================
+
+void moverDiferencial(
+  int desvio
+) {
+
+  int correcao =
+    (int)(
+      desvio * KP
+    );
+
+
+  int velocidadeEsq =
+    velocidadeBase + correcao;
+
+
+  int velocidadeDir =
+    velocidadeBase - correcao;
+
+
+  velocidadeEsq =
+    constrain(
+      velocidadeEsq,
+      0,
+      255
+    );
+
+
+  velocidadeDir =
+    constrain(
+      velocidadeDir,
+      0,
+      255
+    );
+
+
+  ladoEsquerdo(
+    velocidadeEsq
+  );
+
+
+  ladoDireito(
+    velocidadeDir
+  );
+
+
+  controleContinuoAtivo =
+    true;
+
+
+  ultimoComandoContinuo =
+    millis();
+}
+
+
+// ============================================================================
+// GIRO POR TEMPO
+//
+// POSITIVO = DIREITA
+// NEGATIVO = ESQUERDA
+//
+// DIREITA:
+// esquerda -> frente
+// direita  -> ré
+//
+// ESQUERDA:
+// esquerda -> ré
+// direita  -> frente
+// ============================================================================
+
+void girarAngulo(
+  int angulo
+) {
+
+  pararMotores();
+
+  delay(100);
+
+
+  if (angulo == 0) {
+
+    return;
+  }
+
+
+  unsigned long tempoGiro =
+    (
+      (unsigned long)abs(angulo)
+      * TEMPO_GIRO_90_MS
+    ) / 90;
+
+
+  // --------------------------------------------------------------------------
+  // DIREITA
+  // --------------------------------------------------------------------------
+
+  if (angulo > 0) {
+
+    ladoEsquerdo(
+      VELOCIDADE_GIRO
+    );
+
+
+    ladoDireito(
+      -VELOCIDADE_GIRO
+    );
+  }
+
+
+  // --------------------------------------------------------------------------
+  // ESQUERDA
+  // --------------------------------------------------------------------------
+
+  else {
+
+    ladoEsquerdo(
+      -VELOCIDADE_GIRO
+    );
+
+
+    ladoDireito(
+      VELOCIDADE_GIRO
+    );
+  }
+
+
+  delay(
+    tempoGiro
+  );
+
+
+  pararMotores();
+
+  delay(100);
+}
+
+
+// ============================================================================
+// GAP
+// ============================================================================
+
+void transporGap() {
+
+  moverReto(
+    VELOCIDADE_GAP,
+    TEMPO_GAP_MS
+  );
+}
+
+
+// ============================================================================
+// RÉ
+// ============================================================================
+
+void executarRe() {
+
+  moverReto(
+    -VELOCIDADE_RE,
+    TEMPO_RE_MS
+  );
+}
+
+
+// ============================================================================
+// COLETAR VÍTIMA
+// ============================================================================
+
+void coletarVitima() {
+
+  controleContinuoAtivo =
+    false;
+
+
+  pararMotores();
+
+
+  // --------------------------------------------------------------------------
+  // Vira para a garra traseira
+  // --------------------------------------------------------------------------
+
+  girarAngulo(
+    180
+  );
+
+
+  // --------------------------------------------------------------------------
+  // Abre mão
+  // --------------------------------------------------------------------------
+
+  servoMao.write(
+    MAO_ABERTA
+  );
+
+
+  // --------------------------------------------------------------------------
+  // Abaixa braço
+  // --------------------------------------------------------------------------
+
+  servoBraco.write(
+    BRACO_BAIXO
+  );
+
+
+  delay(
+    400
+  );
+
+
+  // --------------------------------------------------------------------------
+  // Aproxima de ré
+  // --------------------------------------------------------------------------
+
+  moverReto(
+    -130,
+    500
+  );
+
+
+  // --------------------------------------------------------------------------
+  // Fecha mão
+  // --------------------------------------------------------------------------
+
+  servoMao.write(
+    MAO_FECHADA
+  );
+
+
+  delay(
+    500
+  );
+
+
+  // --------------------------------------------------------------------------
+  // Levanta braço
+  // --------------------------------------------------------------------------
+
+  servoBraco.write(
+    BRACO_CIMA
+  );
+
+
+  delay(
+    500
+  );
+
+
+  // --------------------------------------------------------------------------
+  // Retorna orientação
+  // --------------------------------------------------------------------------
+
+  girarAngulo(
+    180
+  );
+}
+
+
+// ============================================================================
+// DESPEJAR VÍTIMAS
+// ============================================================================
+
+void despejarVitimas() {
+
+  controleContinuoAtivo =
+    false;
+
+
+  pararMotores();
+
+
+  servoBraco.write(
+    BRACO_DESPEJO
+  );
+
+
+  delay(
+    500
+  );
+
+
+  servoMao.write(
+    MAO_ABERTA
+  );
+
+
+  delay(
+    500
+  );
+
+
+  servoBraco.write(
+    BRACO_CIMA
+  );
+
+
+  delay(
+    500
+  );
+}
+
+
+// ============================================================================
+// CONTROLE DIRETO DA GARRA
+// ============================================================================
+
+void garraDescer() {
+
+  pararMotores();
+
+
+  servoBraco.write(
+    BRACO_BAIXO
+  );
+}
+
+
+void garraSubir() {
+
+  servoBraco.write(
+    BRACO_CIMA
+  );
+}
+
+
+void garraAbrir() {
+
+  servoMao.write(
+    MAO_ABERTA
+  );
+}
+
+
+void garraFechar() {
+
+  servoMao.write(
+    MAO_FECHADA
+  );
+}
+
+
+// ============================================================================
+// TESTE DOS QUATRO MOTORES
+//
+// Comando:
+// T
+//
+// Ordem:
+// TE
+// TD
+// DE
+// DD
+// TODOS
+// ============================================================================
+
+void testeMotores() {
+
+  controleContinuoAtivo =
+    false;
+
+
+  pararMotores();
+
+
+  // --------------------------------------------------------------------------
+  // TRASEIRO ESQUERDO
+  // --------------------------------------------------------------------------
+
+  Serial.println(
+    "TESTE: TRASEIRO ESQUERDO"
+  );
+
+
+  controlarMotor(
+    EN_TE,
+    IN1_TE,
+    IN2_TE,
+    VELOCIDADE_TESTE
+  );
+
+
+  delay(
+    800
+  );
+
+
+  pararMotores();
+
+  delay(
+    400
+  );
+
+
+  // --------------------------------------------------------------------------
+  // TRASEIRO DIREITO
+  // --------------------------------------------------------------------------
+
+  Serial.println(
+    "TESTE: TRASEIRO DIREITO"
+  );
+
+
+  controlarMotor(
+    EN_TD,
+    IN1_TD,
+    IN2_TD,
+    VELOCIDADE_TESTE
+  );
+
+
+  delay(
+    800
+  );
+
+
+  pararMotores();
+
+  delay(
+    400
+  );
+
+
+  // --------------------------------------------------------------------------
+  // DIANTEIRO ESQUERDO
+  // --------------------------------------------------------------------------
+
+  Serial.println(
+    "TESTE: DIANTEIRO ESQUERDO"
+  );
+
+
+  controlarMotor(
+    EN_DE,
+    IN1_DE,
+    IN2_DE,
+    VELOCIDADE_TESTE
+  );
+
+
+  delay(
+    800
+  );
+
+
+  pararMotores();
+
+  delay(
+    400
+  );
+
+
+  // --------------------------------------------------------------------------
+  // DIANTEIRO DIREITO
+  // --------------------------------------------------------------------------
+
+  Serial.println(
+    "TESTE: DIANTEIRO DIREITO"
+  );
+
+
+  controlarMotor(
+    EN_DD,
+    IN1_DD,
+    IN2_DD,
+    VELOCIDADE_TESTE
+  );
+
+
+  delay(
+    800
+  );
+
+
+  pararMotores();
+
+  delay(
+    400
+  );
+
+
+  // --------------------------------------------------------------------------
+  // TODOS PARA FRENTE
+  // --------------------------------------------------------------------------
+
+  Serial.println(
+    "TESTE: TODOS PARA FRENTE"
+  );
+
+
+  moverReto(
+    VELOCIDADE_TESTE,
+    1500
+  );
+
+
+  Serial.println(
+    "TESTE FINALIZADO"
+  );
+}
+
+
+// ============================================================================
+// TESTE DE CURVA
+// ============================================================================
+//
+// Comandos:
+//
+// CD = curva direita
+// CE = curva esquerda
+//
+// Serve para testar SEM Raspberry.
+// ============================================================================
+
+void testeCurvaDireita() {
+
+  controleContinuoAtivo =
+    false;
+
+
+  Serial.println(
+    "TESTE CURVA DIREITA"
+  );
+
+
+  girarAngulo(
+    90
+  );
+}
+
+
+void testeCurvaEsquerda() {
+
+  controleContinuoAtivo =
+    false;
+
+
+  Serial.println(
+    "TESTE CURVA ESQUERDA"
+  );
+
+
+  girarAngulo(
+    -90
+  );
+}
+
+
+// ============================================================================
+// LIMPAR SERIAL
+// ============================================================================
+
+void limparEntradaSerial() {
+
+  while (
+    Serial.available() > 0
+  ) {
+
+    Serial.read();
+  }
+
+
+  indiceSerial = 0;
+}
+
+
+// ============================================================================
+// VELOCIDADES DIRETAS
+//
+// Aceita:
+//
+// 0.50,0.50
+// -0.50,0.50
+//
+// OU:
+//
+// 150,150
+// -100,100
+//
+// ============================================================================
+
+bool executarVelocidadesDiretas(
+  const char* comando
+) {
+
+  const char* virgula =
+    strchr(
+      comando,
+      ','
+    );
+
+
+  if (
+    virgula == NULL
+  ) {
+
+    return false;
+  }
+
+
+  char* fimEsq;
+
+
+  float valorEsq =
+    strtof(
+      comando,
+      &fimEsq
+    );
+
+
+  if (
+    fimEsq != virgula
+  ) {
+
+    return false;
+  }
+
+
+  char* fimDir;
+
+
+  float valorDir =
+    strtof(
+      virgula + 1,
+      &fimDir
+    );
+
+
+  if (
+    *fimDir != '\0'
+  ) {
+
+    return false;
+  }
+
+
+  int velEsq;
+
+  int velDir;
+
+
+  // --------------------------------------------------------------------------
+  // NORMALIZADO -1 até 1
+  // --------------------------------------------------------------------------
+
+  if (
+    valorEsq >= -1.05 &&
+    valorEsq <= 1.05 &&
+    valorDir >= -1.05 &&
+    valorDir <= 1.05
+  ) {
+
+    velEsq =
+      (int)(
+        valorEsq * 255.0
+      );
+
+
+    velDir =
+      (int)(
+        valorDir * 255.0
+      );
+  }
+
+
+  // --------------------------------------------------------------------------
+  // PWM -255 até 255
+  // --------------------------------------------------------------------------
+
+  else {
+
+    velEsq =
+      constrain(
+        (int)valorEsq,
+        -255,
+        255
+      );
+
+
+    velDir =
+      constrain(
+        (int)valorDir,
+        -255,
+        255
+      );
+  }
+
+
+  ladoEsquerdo(
+    velEsq
+  );
+
+
+  ladoDireito(
+    velDir
+  );
+
+
+  controleContinuoAtivo =
+    true;
+
+
+  ultimoComandoContinuo =
+    millis();
+
+
+  return true;
+}
+
+
+// ============================================================================
+// PROCESSAR COMANDOS
+// ============================================================================
+
+void processarComando(
+  const char* comando
+) {
+
+  // ==========================================================================
+  // SEGUIMENTO DE LINHA
+  // ==========================================================================
+
+  if (
+    strncmp(
+      comando,
+      "S,",
+      2
+    ) == 0
+  ) {
+
+    int desvio =
+      atoi(
+        comando + 2
+      );
+
+
+    moverDiferencial(
+      desvio
+    );
+
+
+    return;
+  }
+
+
+  // ==========================================================================
+  // PARAR
+  // ==========================================================================
+
+  if (
+    strcmp(
+      comando,
+      "P"
+    ) == 0 ||
+    strcmp(
+      comando,
+      "STOP"
+    ) == 0
+  ) {
+
+    controleContinuoAtivo =
+      false;
+
+
+    pararMotores();
+
+
+    return;
+  }
+
+
+  // ==========================================================================
+  // VERDE ESQUERDA
+  // ==========================================================================
+
+  if (
+    strcmp(
+      comando,
+      "E"
+    ) == 0
+  ) {
+
+    controleContinuoAtivo =
+      false;
+
+
+    girarAngulo(
+      -90
+    );
+
+
+    limparEntradaSerial();
+
+
+    return;
+  }
+
+
+  // ==========================================================================
+  // VERDE DIREITA
+  // ==========================================================================
+
+  if (
+    strcmp(
+      comando,
+      "D"
+    ) == 0
+  ) {
+
+    controleContinuoAtivo =
+      false;
+
+
+    girarAngulo(
+      90
+    );
+
+
+    limparEntradaSerial();
+
+
+    return;
+  }
+
+
+  // ==========================================================================
+  // BECO SEM SAÍDA
+  // ==========================================================================
+
+  if (
+    strcmp(
+      comando,
+      "B"
+    ) == 0
+  ) {
+
+    controleContinuoAtivo =
+      false;
+
+
+    girarAngulo(
+      180
+    );
+
+
+    limparEntradaSerial();
+
+
+    return;
+  }
+
+
+  // ==========================================================================
+  // GAP
+  // ==========================================================================
+
+  if (
+    strcmp(
+      comando,
+      "G"
+    ) == 0
+  ) {
+
+    controleContinuoAtivo =
+      false;
+
+
+    transporGap();
+
+
+    limparEntradaSerial();
+
+
+    return;
+  }
+
+
+  // ==========================================================================
+  // RÉ
+  // ==========================================================================
+
+  if (
+    strcmp(
+      comando,
+      "R"
+    ) == 0
+  ) {
+
+    controleContinuoAtivo =
+      false;
+
+
+    executarRe();
+
+
+    limparEntradaSerial();
+
+
+    return;
+  }
+
+
+  // ==========================================================================
+  // FRENTE - TESTE
+  // ==========================================================================
+
+  if (
+    strcmp(
+      comando,
+      "F"
+    ) == 0
+  ) {
+
+    ladoEsquerdo(
+      VELOCIDADE_TESTE
+    );
+
+
+    ladoDireito(
+      VELOCIDADE_TESTE
+    );
+
+
+    controleContinuoAtivo =
+      true;
+
+
+    ultimoComandoContinuo =
+      millis();
+
+
+    return;
+  }
+
+
+  // ==========================================================================
+  // TESTE DOS MOTORES
+  // ==========================================================================
+
+  if (
+    strcmp(
+      comando,
+      "T"
+    ) == 0
+  ) {
+
+    testeMotores();
+
+
+    limparEntradaSerial();
+
+
+    return;
+  }
+
+
+  // ==========================================================================
+  // TESTE DIREITA
+  // ==========================================================================
+
+  if (
+    strcmp(
+      comando,
+      "CD"
+    ) == 0
+  ) {
+
+    testeCurvaDireita();
+
+
+    limparEntradaSerial();
+
+
+    return;
+  }
+
+
+  // ==========================================================================
+  // TESTE ESQUERDA
+  // ==========================================================================
+
+  if (
+    strcmp(
+      comando,
+      "CE"
+    ) == 0
+  ) {
+
+    testeCurvaEsquerda();
+
+
+    limparEntradaSerial();
+
+
+    return;
+  }
+
+
+  // ==========================================================================
+  // COLETAR VÍTIMA
+  // ==========================================================================
+
+  if (
+    strcmp(
+      comando,
+      "U"
+    ) == 0 ||
+    strcmp(
+      comando,
+      "M"
+    ) == 0
+  ) {
+
+    coletarVitima();
+
+
+    limparEntradaSerial();
+
+
+    return;
+  }
+
+
+  // ==========================================================================
+  // DESPEJAR VÍTIMAS
+  // ==========================================================================
+
+  if (
+    strcmp(
+      comando,
+      "L"
+    ) == 0 ||
+    strcmp(
+      comando,
+      "K"
+    ) == 0
+  ) {
+
+    despejarVitimas();
+
+
+    limparEntradaSerial();
+
+
+    return;
+  }
+
+
+  // ==========================================================================
+  // GARRA
+  // ==========================================================================
+
+  if (
+    strcmp(
+      comando,
+      "GARRA_DESCER"
+    ) == 0
+  ) {
+
+    garraDescer();
+
+    return;
+  }
+
+
+  if (
+    strcmp(
+      comando,
+      "GARRA_SUBIR"
+    ) == 0
+  ) {
+
+    garraSubir();
+
+    return;
+  }
+
+
+  if (
+    strcmp(
+      comando,
+      "GARRA_ABRIR"
+    ) == 0
+  ) {
+
+    garraAbrir();
+
+    return;
+  }
+
+
+  if (
+    strcmp(
+      comando,
+      "GARRA_FECHAR"
+    ) == 0
+  ) {
+
+    garraFechar();
+
+    return;
+  }
+
+
+  // ==========================================================================
+  // PING
+  // ==========================================================================
+
+  if (
+    strcmp(
+      comando,
+      "PING"
+    ) == 0
+  ) {
+
+    Serial.println(
+      "PONG"
+    );
+
+
+    return;
+  }
+
+
+  // ==========================================================================
+  // VELOCIDADES DIRETAS
+  // ==========================================================================
+
+  if (
+    executarVelocidadesDiretas(
+      comando
+    )
+  ) {
+
+    return;
+  }
+
+
+  // ==========================================================================
+  // COMANDO DESCONHECIDO
+  // ==========================================================================
+
+  Serial.print(
+    "COMANDO_DESCONHECIDO:"
+  );
+
+
+  Serial.println(
+    comando
+  );
+}
+
+
+// ============================================================================
+// LEITURA SERIAL
+// ============================================================================
+
+void lerSerial() {
+
+  while (
+    Serial.available() > 0
+  ) {
+
+    char recebido =
+      Serial.read();
+
+
+    // Ignora CR
+
+    if (
+      recebido == '\r'
+    ) {
+
+      continue;
+    }
+
+
+    // ------------------------------------------------------------------------
+    // FIM DA LINHA
+    // ------------------------------------------------------------------------
+
+    if (
+      recebido == '\n'
+    ) {
+
+      if (
+        indiceSerial > 0
+      ) {
+
+        bufferSerial[
+          indiceSerial
+        ] = '\0';
+
+
+        processarComando(
+          bufferSerial
+        );
+
+
+        indiceSerial = 0;
+      }
+
+
+      continue;
+    }
+
+
+    // ------------------------------------------------------------------------
+    // GUARDA CARACTERE
+    // ------------------------------------------------------------------------
+
+    if (
+      indiceSerial <
+      sizeof(bufferSerial) - 1
+    ) {
+
+      bufferSerial[
+        indiceSerial++
+      ] = recebido;
+    }
+
+
+    // ------------------------------------------------------------------------
+    // BUFFER CHEIO
+    // ------------------------------------------------------------------------
+
+    else {
+
+      indiceSerial = 0;
+
+
+      pararMotores();
+
+
+      Serial.println(
+        "ERRO_BUFFER_SERIAL"
+      );
+    }
+  }
+}
+
+
+// ============================================================================
+// TIMEOUT DE SEGURANÇA
+// ============================================================================
+
+void verificarTimeoutSerial() {
+
+  if (
+    controleContinuoAtivo &&
+    (
+      millis() -
+      ultimoComandoContinuo
+    ) >
+    TIMEOUT_SERIAL_MS
+  ) {
+
+    pararMotores();
+
+
+    controleContinuoAtivo =
+      false;
+
+
+    Serial.println(
+      "TIMEOUT_SERIAL"
+    );
+  }
+}
+
+
+// ============================================================================
+// SETUP
+// ============================================================================
+
+void setup() {
+
+  // --------------------------------------------------------------------------
+  // SERIAL
+  // --------------------------------------------------------------------------
+
+  Serial.begin(
+    BAUDRATE
+  );
+
+
+  // --------------------------------------------------------------------------
+  // PWM 8 BITS
+  // --------------------------------------------------------------------------
+
+  analogWriteResolution(
+    8
+  );
+
+
+  // --------------------------------------------------------------------------
+  // TRASEIRO ESQUERDO
+  // --------------------------------------------------------------------------
+
+  pinMode(
+    EN_TE,
+    OUTPUT
+  );
+
+  pinMode(
+    IN1_TE,
+    OUTPUT
+  );
+
+  pinMode(
+    IN2_TE,
+    OUTPUT
+  );
+
+
+  // --------------------------------------------------------------------------
+  // TRASEIRO DIREITO
+  // --------------------------------------------------------------------------
+
+  pinMode(
+    EN_TD,
+    OUTPUT
+  );
+
+  pinMode(
+    IN1_TD,
+    OUTPUT
+  );
+
+  pinMode(
+    IN2_TD,
+    OUTPUT
+  );
+
+
+  // --------------------------------------------------------------------------
+  // DIANTEIRO ESQUERDO
+  // --------------------------------------------------------------------------
+
+  pinMode(
+    EN_DE,
+    OUTPUT
+  );
+
+  pinMode(
+    IN1_DE,
+    OUTPUT
+  );
+
+  pinMode(
+    IN2_DE,
+    OUTPUT
+  );
+
+
+  // --------------------------------------------------------------------------
+  // DIANTEIRO DIREITO
+  // --------------------------------------------------------------------------
+
+  pinMode(
+    EN_DD,
+    OUTPUT
+  );
+
+  pinMode(
+    IN1_DD,
+    OUTPUT
+  );
+
+  pinMode(
+    IN2_DD,
+    OUTPUT
+  );
+
+
+  // --------------------------------------------------------------------------
+  // SEGURANÇA
+  // --------------------------------------------------------------------------
+
+  pararMotores();
+
+
+  // --------------------------------------------------------------------------
+  // SERVOS
+  // --------------------------------------------------------------------------
+
+  servoBraco.attach(
+    PINO_SERVO_BRACO
+  );
+
+
+  servoMao.attach(
+    PINO_SERVO_MAO
+  );
+
+
+  servoBraco.write(
+    BRACO_CIMA
+  );
+
+
+  servoMao.write(
+    MAO_ABERTA
+  );
+
+
+  delay(
+    1000
+  );
+
+
+  // --------------------------------------------------------------------------
+  // PRONTO
+  // --------------------------------------------------------------------------
+
+  Serial.println(
+    "WAKANDA_READY"
+  );
+}
+
+
+// ============================================================================
+// LOOP
+// ============================================================================
+
+void loop() {
+
+  lerSerial();
+
+  verificarTimeoutSerial();
+}
