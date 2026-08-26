@@ -1,0 +1,616 @@
+#include <Wire.h>
+#include <Servo.h>
+#include <Adafruit_Sensor.h>
+#include <Adafruit_BNO055.h>
+#include <MPU6050.h>          // MPU6050 (GY-521)
+#include "Adafruit_VL53L0X.h" // Sensor Laser de Distância (VL53L0X)
+
+
+// ==============================================================================
+// MAPEAMENTO DOS PINOS
+// ==============================================================================
+// Nesta parte definimos onde cada componente está conectado ao Arduino.
+//
+// Os quatro primeiros pinos controlam os dois lados dos motores através dos
+// drivers. Também temos um pino para o relé da fita LED e dois pinos para os
+// servos responsáveis pelo braço e pela mão da garra.
+#define MOTOR_ESQ_PWM   5
+#define MOTOR_ESQ_DIR   4
+#define MOTOR_DIR_PWM   6
+#define MOTOR_DIR_DIR   7
+
+#define PINO_RELE_LED   2
+
+#define PINO_SERVO_BRACO 9
+#define PINO_SERVO_MAO   10
+
+
+// ==============================================================================
+// OBJETOS DOS SERVOS E SENSORES
+// ==============================================================================
+// Criamos os objetos que representam os componentes utilizados pelo robô.
+//
+// Os servos controlam a garra, enquanto o VL53L0X é usado para medir a distância
+// até possíveis obstáculos. O MPU6050 e o BNO055 são sensores de movimento
+// conectados através do barramento I2C.
+Servo servoBraco;
+Servo servoMao;
+
+Adafruit_VL53L0X lox = Adafruit_VL53L0X();
+
+MPU6050 mpu;
+Adafruit_BNO055 bno = Adafruit_BNO055(55, 0x28);
+
+
+// ==============================================================================
+// CONFIGURAÇÕES GERAIS DO ROBÔ
+// ==============================================================================
+// Aqui ficam alguns valores que determinam o comportamento do robô.
+//
+// A velocidade base é utilizada durante o acompanhamento da linha. Já os
+// valores do VL53L0X definem a distância considerada segura antes de iniciar
+// um desvio.
+//
+// A variável "emDesvio" serve como uma trava: enquanto o robô estiver executando
+// uma manobra automática, ele não deve receber novos comandos de movimento.
+// Também guardamos o último lado utilizado para que o próximo obstáculo seja
+// contornado pelo lado oposto.
+int velocidadeBase = 160;
+
+const int OFFSET_SENSOR = 35;
+const int DISTANCIA_OBSTACULO_MM = 100;
+
+bool emDesvio = false;
+bool ultimoDesvioFoiParaDireita = true;
+
+
+// ==============================================================================
+// CONFIGURAÇÃO INICIAL
+// ==============================================================================
+// O setup prepara todos os componentes antes de o robô começar a funcionar.
+//
+// Primeiro configuramos a comunicação com o Raspberry Pi e os pinos dos
+// motores. Depois posicionamos os servos, iniciamos o barramento I2C e
+// inicializamos os sensores.
+//
+// O VL53L0X recebe ainda um tempo de medição definido para equilibrar a
+// velocidade das leituras com a estabilidade da medição.
+void setup() {
+  Serial.begin(9600);
+
+  // Configuração dos motores
+  pinMode(MOTOR_ESQ_PWM, OUTPUT);
+  pinMode(MOTOR_ESQ_DIR, OUTPUT);
+  pinMode(MOTOR_DIR_PWM, OUTPUT);
+  pinMode(MOTOR_DIR_DIR, OUTPUT);
+
+  // O relé começa desligado para evitar que a fita LED seja acionada
+  // automaticamente quando o Arduino for ligado.
+  pinMode(PINO_RELE_LED, OUTPUT);
+  digitalWrite(PINO_RELE_LED, LOW);
+
+  // Os servos começam em posições conhecidas para que a garra não faça
+  // movimentos inesperados durante a inicialização.
+  servoBraco.attach(PINO_SERVO_BRACO);
+  servoMao.attach(PINO_SERVO_MAO);
+
+  servoBraco.write(180);
+  servoMao.write(0);
+
+  // Todos os sensores I2C utilizam o mesmo barramento.
+  Wire.begin();
+
+  // Inicialização dos sensores de movimento.
+  mpu.initialize();
+  bno.begin();
+
+  // Tentamos iniciar o sensor de distância.
+  Serial.println("Inicializando sensor VL53L0X...");
+
+  if (!lox.begin()) {
+    Serial.println(F("Falha ao inicializar o sensor VL53L0X!"));
+  } else {
+    lox.setMeasurementTimingBudgetMicroSeconds(33000);
+    Serial.println(F("VL53L0X pronto e calibrado!"));
+  }
+
+  // Pequena espera para que todos os componentes terminem de inicializar
+  // antes do início do funcionamento normal.
+  delay(1000);
+}
+
+
+// ==============================================================================
+// LOOP PRINCIPAL
+// ==============================================================================
+// O loop é responsável por coordenar o funcionamento do robô.
+//
+// A prioridade é verificar se existe um obstáculo próximo. Se houver, o robô
+// executa o desvio automaticamente antes de considerar novos comandos.
+//
+// Caso não esteja realizando uma manobra, o Arduino verifica se recebeu algum
+// comando do Raspberry Pi. Esses comandos podem controlar o movimento, curvas,
+// LED ou as funções da garra.
+void loop() {
+
+  // Antes de aceitar comandos externos, verificamos constantemente se existe
+  // um obstáculo próximo usando o VL53L0X.
+  if (!emDesvio) {
+    int distanciaAtualMM = lerDistanciaCalibrada(5);
+
+    if (distanciaAtualMM <= DISTANCIA_OBSTACULO_MM &&
+        distanciaAtualMM > 0) {
+
+      Serial.print("Obstaculo detectado a ");
+      Serial.print(distanciaAtualMM);
+      Serial.println(" mm! Iniciando desvio...");
+
+      desviarObstaculo();
+
+      // O restante deste ciclo não precisa ser executado porque o robô já
+      // está ocupado realizando a manobra de desvio.
+      return;
+    }
+  }
+
+
+  // Quando o robô está livre, verificamos se o Raspberry Pi enviou algum
+  // comando pela comunicação USB/Serial.
+  if (Serial.available() > 0 && !emDesvio) {
+
+    String comando = Serial.readStringUntil('\n');
+    comando.trim();
+
+
+    // O comando "S," é usado para o acompanhamento da linha.
+    // Depois da vírgula vem o valor do desvio em pixels enviado pelo Raspberry.
+    if (comando.startsWith("S,")) {
+
+      int desvio = comando.substring(2).toInt();
+      moverDiferencial(desvio);
+    }
+
+    // Os próximos comandos representam ações específicas da pista.
+    else if (comando == "E") {
+      girarAngulo(-90);
+    }
+
+    else if (comando == "D") {
+      girarAngulo(90);
+    }
+
+    else if (comando == "B") {
+      girarAngulo(180);
+    }
+
+    else if (comando == "G") {
+      moverFrente(150, 400);
+    }
+
+    else if (comando == "P") {
+      pararMotores();
+    }
+
+    else if (comando == "R") {
+      moverFrente(-130, 300);
+    }
+
+
+    // Na sala de resgate, os comandos também podem controlar a iluminação
+    // e a garra utilizada para manipular as vítimas.
+    else if (comando == "a") {
+      digitalWrite(PINO_RELE_LED, HIGH);
+    }
+
+    else if (comando == "X") {
+      digitalWrite(PINO_RELE_LED, LOW);
+    }
+
+    else if (comando == "U" || comando == "M") {
+      coletarVitima();
+    }
+
+    else if (comando == "L" || comando == "K") {
+      despejarVitimas();
+    }
+  }
+}
+
+
+// ==============================================================================
+// LEITURA DO VL53L0X COM FILTRO E CALIBRAÇÃO
+// ==============================================================================
+// O sensor não é lido apenas uma vez. Fazemos várias medições e calculamos
+// uma média entre as leituras consideradas válidas.
+//
+// Isso ajuda a diminuir pequenas oscilações que podem aparecer durante a
+// medição. Depois da média, aplicamos o OFFSET definido anteriormente para
+// compensar o erro encontrado durante a calibração do sensor.
+int lerDistanciaCalibrada(int amostras) {
+
+  long soma = 0;
+  int leiturasValidas = 0;
+
+  for (int i = 0; i < amostras; i++) {
+
+    VL53L0X_RangingMeasurementData_t measure;
+
+    lox.rangingTest(&measure, false);
+
+    // O status 4 indica que a medição está fora do alcance esperado.
+    // Só utilizamos leituras que foram consideradas válidas.
+    if (measure.RangeStatus != 4) {
+      soma += measure.RangeMilliMeter;
+      leiturasValidas++;
+    }
+
+    delay(5);
+  }
+
+
+  // Se pelo menos uma leitura foi válida, calculamos a distância média
+  // e aplicamos a correção de calibração.
+  if (leiturasValidas > 0) {
+
+    int media = soma / leiturasValidas;
+
+    int distanciaFinal = media - OFFSET_SENSOR;
+
+    // Evitamos que uma correção muito grande resulte em uma distância negativa.
+    if (distanciaFinal < 0)
+      distanciaFinal = 0;
+
+    return distanciaFinal;
+  }
+
+  // Caso nenhuma leitura seja aproveitável, retornamos um valor que representa
+  // uma distância fora do alcance do sensor.
+  else {
+    return 8191;
+  }
+}
+
+
+// ==============================================================================
+// DESVIO AUTOMÁTICO DE OBSTÁCULOS
+// ==============================================================================
+// Quando o VL53L0X identifica um obstáculo próximo, esta função assume
+// temporariamente o controle do robô.
+//
+// O robô primeiro se afasta do obstáculo, depois realiza uma sequência de
+// giros e deslocamentos para contorná-lo. O lado escolhido é alternado a cada
+// obstáculo, evitando que o robô tente sempre passar pelo mesmo lado.
+//
+// Durante toda a manobra, "emDesvio" fica ativado para impedir que novos
+// comandos do Raspberry Pi interfiram no movimento.
+void desviarObstaculo() {
+
+  emDesvio = true;
+
+  pararMotores();
+  delay(200);
+
+
+  // Escolhemos o lado da manobra com base no último desvio realizado.
+  // 1 representa direita e -1 representa esquerda.
+  int multiplicadorDirecao =
+      (ultimoDesvioFoiParaDireita) ? 1 : -1;
+
+
+  // Primeiro o robô dá uma pequena ré para criar espaço entre ele e o obstáculo.
+  moverFrente(-130, 300);
+  delay(100);
+
+
+  // Agora o robô gira 90° para o lado escolhido.
+  girarAngulo(90 * multiplicadorDirecao);
+  delay(100);
+
+
+  // Avança para passar pela lateral do obstáculo.
+  moverFrente(140, 700);
+  delay(100);
+
+
+  // Volta a apontar na direção original da pista.
+  girarAngulo(-90 * multiplicadorDirecao);
+  delay(100);
+
+
+  // Avança pelo comprimento do obstáculo.
+  moverFrente(140, 900);
+  delay(100);
+
+
+  // Faz outra curva para começar a retornar em direção à linha.
+  girarAngulo(-90 * multiplicadorDirecao);
+  delay(100);
+
+
+  // Avança até alcançar novamente a região da pista.
+  moverFrente(140, 700);
+  delay(100);
+
+
+  // Finaliza a manobra realinhando o robô com a direção original.
+  girarAngulo(90 * multiplicadorDirecao);
+  delay(100);
+
+
+  // O próximo obstáculo será contornado pelo lado oposto.
+  ultimoDesvioFoiParaDireita = !ultimoDesvioFoiParaDireita;
+
+
+  // O desvio terminou. A partir daqui o robô pode voltar a receber comandos
+  // normalmente do Raspberry Pi.
+  emDesvio = false;
+}
+
+
+// ==============================================================================
+// CONTROLE DIFERENCIAL DOS MOTORES
+// ==============================================================================
+// Esta função transforma o desvio enviado pelo Raspberry Pi em uma diferença
+// de velocidade entre os dois lados do robô.
+//
+// Se a linha estiver deslocada para um lado, um motor recebe um pouco mais de
+// velocidade e o outro um pouco menos. Dessa forma, o robô consegue corrigir
+// sua trajetória sem precisar fazer uma curva brusca.
+//
+// O valor "kp" determina o quanto a correção influencia na velocidade.
+void moverDiferencial(int desvio) {
+
+  float kp = 0.55;
+
+  int correcao = desvio * kp;
+
+  int velEsq = velocidadeBase + correcao;
+  int velDir = velocidadeBase - correcao;
+
+
+  // Mantemos as velocidades dentro do intervalo aceito pelo PWM.
+  velEsq = constrain(velEsq, 0, 255);
+  velDir = constrain(velDir, 0, 255);
+
+
+  // Os dois lados seguem para frente, mas com velocidades diferentes
+  // dependendo da posição da linha.
+  digitalWrite(MOTOR_ESQ_DIR, HIGH);
+  analogWrite(MOTOR_ESQ_PWM, velEsq);
+
+  digitalWrite(MOTOR_DIR_DIR, HIGH);
+  analogWrite(MOTOR_DIR_PWM, velDir);
+}
+
+
+// ==============================================================================
+// MOVIMENTO PARA FRENTE OU PARA TRÁS
+// ==============================================================================
+// Esta função é usada quando precisamos fazer um deslocamento durante um
+// determinado período.
+//
+// Valores positivos fazem o robô andar para frente, enquanto valores negativos
+// fazem os dois lados girarem no sentido contrário, colocando o robô em ré.
+// Depois do tempo determinado, os motores são automaticamente parados.
+void moverFrente(int vel, int tempoMs) {
+
+  if (vel >= 0) {
+
+    digitalWrite(MOTOR_ESQ_DIR, HIGH);
+    digitalWrite(MOTOR_DIR_DIR, HIGH);
+
+  } else {
+
+    digitalWrite(MOTOR_ESQ_DIR, LOW);
+    digitalWrite(MOTOR_DIR_DIR, LOW);
+
+    vel = -vel;
+  }
+
+
+  analogWrite(MOTOR_ESQ_PWM, vel);
+  analogWrite(MOTOR_DIR_PWM, vel);
+
+  delay(tempoMs);
+
+  pararMotores();
+}
+
+
+// ==============================================================================
+// PARADA DOS MOTORES
+// ==============================================================================
+// Centralizamos a parada dos motores em uma única função para facilitar o
+// controle do robô.
+//
+// Sempre que uma manobra termina ou o robô precisa interromper o movimento,
+// basta chamar esta função.
+void pararMotores() {
+
+  analogWrite(MOTOR_ESQ_PWM, 0);
+  analogWrite(MOTOR_DIR_PWM, 0);
+}
+
+
+// ==============================================================================
+// GIRO CONTROLADO PELO MPU6050 (GY-521)
+// ==============================================================================
+// Esta função permite que o robô faça curvas usando o giroscópio para medir
+// quanto ele realmente girou.
+//
+// O sensor fornece a velocidade angular no eixo Z. A cada ciclo, essa
+// velocidade é integrada ao longo do tempo para estimar o ângulo percorrido.
+//
+// Valores positivos fazem o robô girar para a direita e valores negativos
+// fazem o robô girar para a esquerda. O movimento continua até atingir o
+// ângulo solicitado.
+void girarAngulo(int anguloAlvo) {
+
+  pararMotores();
+  delay(100);
+
+
+  int16_t ax, ay, az, gx, gy, gz;
+
+  float yawAtual = 0;
+
+  unsigned long tempoAnterior = millis();
+
+
+  // Continuamos girando enquanto o ângulo calculado ainda não chegou ao
+  // ângulo solicitado.
+  while (abs(yawAtual) < abs(anguloAlvo)) {
+
+    unsigned long tempoAtual = millis();
+
+    float dt =
+        (tempoAtual - tempoAnterior) / 1000.0;
+
+    tempoAnterior = tempoAtual;
+
+
+    // Fazemos uma nova leitura do MPU6050 e pegamos principalmente a
+    // velocidade de rotação no eixo Z.
+    mpu.getMotion6(
+        &ax,
+        &ay,
+        &az,
+        &gx,
+        &gy,
+        &gz
+    );
+
+
+    // Convertemos a leitura do giroscópio para graus por segundo.
+    float gz_dps = gz / 131.0;
+
+
+    // Estimamos quanto o robô girou desde a última leitura.
+    yawAtual += gz_dps * dt;
+
+
+    // Para girar para a direita, os lados dos motores giram em sentidos
+    // opostos. Para a esquerda, fazemos o contrário.
+    if (anguloAlvo > 0) {
+
+      digitalWrite(MOTOR_ESQ_DIR, HIGH);
+      analogWrite(MOTOR_ESQ_PWM, 130);
+
+      digitalWrite(MOTOR_DIR_DIR, LOW);
+      analogWrite(MOTOR_DIR_PWM, 130);
+
+    } else {
+
+      digitalWrite(MOTOR_ESQ_DIR, LOW);
+      analogWrite(MOTOR_ESQ_PWM, 130);
+
+      digitalWrite(MOTOR_DIR_DIR, HIGH);
+      analogWrite(MOTOR_DIR_PWM, 130);
+    }
+  }
+
+
+  // Assim que o ângulo desejado é alcançado, paramos imediatamente os motores.
+  pararMotores();
+}
+
+
+// ==============================================================================
+// COLETA DE VÍTIMA COM A GARRA
+// ==============================================================================
+// Esta função executa toda a sequência necessária para pegar uma vítima.
+//
+// Primeiro o robô vira para posicionar a garra, depois abre a mão e abaixa
+// o braço. Em seguida, aproxima o robô, fecha a mão para segurar a vítima e
+// levanta o braço.
+//
+// Depois de realizar a coleta, o robô gira novamente para voltar à posição
+// anterior.
+void coletarVitima() {
+
+  // Enquanto a coleta estiver acontecendo, outros comandos ficam bloqueados.
+  emDesvio = true;
+
+  pararMotores();
+
+
+  // Posiciona a parte traseira do robô em direção à vítima.
+  girarAngulo(180);
+
+  delay(200);
+
+
+  // Abre a mão e abaixa o braço para preparar a coleta.
+  servoMao.write(0);
+  servoBraco.write(60);
+
+  delay(400);
+
+
+  // O robô dá uma pequena ré para aproximar a garra da vítima.
+  digitalWrite(MOTOR_ESQ_DIR, LOW);
+  analogWrite(MOTOR_ESQ_PWM, 130);
+
+  digitalWrite(MOTOR_DIR_DIR, LOW);
+  analogWrite(MOTOR_DIR_PWM, 130);
+
+  delay(500);
+
+  pararMotores();
+
+
+  // Depois de posicionar a garra, fechamos a mão para segurar a vítima.
+  servoMao.write(110);
+
+  delay(500);
+
+
+  // Levantamos o braço para retirar a vítima do chão.
+  servoBraco.write(180);
+
+  delay(500);
+
+
+  // Voltamos a orientação original do robô.
+  girarAngulo(180);
+
+
+  // A coleta terminou e o robô pode voltar a receber comandos.
+  emDesvio = false;
+}
+
+
+// ==============================================================================
+// DESPEJO DAS VÍTIMAS
+// ==============================================================================
+// Depois que as vítimas foram transportadas até o local correto, esta função
+// realiza a sequência de movimentos da garra para soltá-las.
+//
+// O braço primeiro desce, a mão abre para liberar a vítima e, por fim, o braço
+// retorna à posição inicial.
+void despejarVitimas() {
+
+  // Durante o processo de descarregamento, bloqueamos outros comandos.
+  emDesvio = true;
+
+  pararMotores();
+
+
+  // Abaixa o braço até a posição de descarregamento.
+  servoBraco.write(90);
+  delay(500);
+
+
+  // Abre a mão para liberar as vítimas.
+  servoMao.write(0);
+  delay(500);
+
+
+  // Retorna o braço para a posição inicial.
+  servoBraco.write(180);
+  delay(500);
+
+
+  // Finaliza a operação e libera o robô para continuar recebendo comandos.
+  emDesvio = false;
+}
