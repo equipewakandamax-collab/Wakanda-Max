@@ -1,0 +1,945 @@
+# ==============================================================================
+# SEGUE A LINHA ATÉ ENCONTRAR A TRANSIÇÃO PARA A SALA DE RESGATE
+#
+# Este programa cuida da primeira parte do percurso do robô. A câmera identifica
+# a pista e algumas marcações importantes, enquanto o Arduino recebe comandos
+# para controlar os motores.
+#
+# Quando a linha prata é confirmada por alguns frames consecutivos, o programa
+# encerra esta etapa e passa o controle para o SalaResgate.py.
+#
+# O vídeo também é enviado para o monitor usando FFmpeg/ffplay, o que facilita
+# acompanhar em tempo real o que a câmera está enxergando.
+# ==============================================================================
+
+
+# BIBLIOTECAS
+import cv2
+import time
+import serial
+import numpy as np
+import subprocess
+import sys
+from collections import Counter
+
+
+# CONFIGURAÇÕES GERAIS
+# Aqui ficam as configurações que são usadas em várias partes do programa.
+# Deixar esses valores concentrados facilita fazer ajustes na câmera e na
+# comunicação sem precisar procurar pelo código inteiro.
+LARGURA_FRAME = 640
+ALTURA_FRAME = 480
+PORTA_SERIAL_1 = "/dev/ttyACM0"
+PORTA_SERIAL_2 = "/dev/ttyUSB0"
+
+
+# SEGURANÇA DA DETECÇÃO DA LINHA PRATA
+# A linha prata não deve ser reconhecida apenas porque apareceu em um único
+# frame. Por isso, exigimos algumas confirmações seguidas antes de mudar para
+# o programa da Sala de Resgate.
+LIMITE_CONFIRMACAO_PRATA = 3
+
+
+# ==============================================================================
+# COMUNICAÇÃO COM O ARDUINO
+# ==============================================================================
+
+def conectar_serial():
+    """
+    Tenta encontrar o Arduino nas portas seriais configuradas.
+
+    Como a porta pode mudar dependendo de como o Arduino foi conectado ao
+    Raspberry Pi, o programa testa as duas possibilidades. Assim que consegue
+    estabelecer a conexão, retorna o objeto Serial que será usado pelo restante
+    do programa.
+    """
+    portas = [PORTA_SERIAL_1, PORTA_SERIAL_2]
+
+    for porta in portas:
+        try:
+            arduino = serial.Serial(porta, 9600, timeout=1)
+            time.sleep(2)
+
+            print(f"Arduino conectado em {porta}")
+            return arduino
+
+        except:
+            pass
+
+    print("ERRO: Arduino não encontrado.")
+    return None
+
+
+def enviar_serial(arduino, dados):
+    """
+    Envia um comando para o Arduino.
+
+    Essa função existe principalmente para evitar que o programa quebre caso
+    a conexão serial não esteja disponível. Se não houver Arduino conectado,
+    simplesmente não envia nada.
+    """
+    if arduino is None:
+        return
+
+    try:
+        arduino.write(dados)
+    except:
+        pass
+
+
+# ==============================================================================
+# CÂMERA
+# ==============================================================================
+
+def abrir_webcam_unica():
+    """
+    Abre a webcam conectada ao Raspberry Pi.
+
+    A câmera é aberta pelo índice 0 e configurada para trabalhar na resolução
+    definida no início do programa. Caso não seja possível abrir a câmera,
+    retornamos None para que o programa possa tentar novamente depois.
+    """
+    print("Abrindo Webcam USB (Porta 0)...")
+
+    camera = cv2.VideoCapture(0, cv2.CAP_V4L2)
+
+    if not camera.isOpened():
+        print("ERRO CRÍTICO: Não foi possível abrir a câmera no índice 0.")
+        return None
+
+    camera.set(cv2.CAP_PROP_FRAME_WIDTH, LARGURA_FRAME)
+    camera.set(cv2.CAP_PROP_FRAME_HEIGHT, ALTURA_FRAME)
+
+    return camera
+
+
+# ==============================================================================
+# TRANSIÇÃO PARA A SALA DE RESGATE
+# ==============================================================================
+
+def transicionar_para_resgate(camera, arduino, ffplay_proc):
+    """
+    Encerra tudo que pertence ao seguidor de pista e passa o controle para
+    o programa SalaResgate.py.
+
+    Antes de iniciar o próximo programa, liberamos a câmera, fechamos a
+    comunicação com o Arduino e encerramos o ffplay. Isso é importante porque
+    o próximo código também poderá precisar desses mesmos recursos.
+    """
+    print("\n" + "="*50)
+    print("[TRANSIÇÃO] Iniciando transição para a Sala de Resgate...")
+    print("="*50)
+
+    # Primeiro encerramos o ffplay, caso ele esteja sendo usado.
+    if ffplay_proc is not None:
+        try:
+            ffplay_proc.stdin.close()
+            ffplay_proc.terminate()
+            print("[TRANSIÇÃO] Transmissão do FFmpeg finalizada.")
+
+        except Exception as e:
+            print(f"[AVISO] Erro ao fechar ffplay: {e}")
+
+    # Depois liberamos a câmera para evitar conflito com o próximo programa.
+    if camera is not None:
+        camera.release()
+        print("[TRANSIÇÃO] Recursos da câmera liberados.")
+
+    # Por fim, fechamos a comunicação serial com o Arduino.
+    if arduino is not None:
+        arduino.close()
+        print("[TRANSIÇÃO] Conexão Serial finalizada.")
+
+    # Pequena pausa para garantir que o sistema operacional termine de
+    # liberar os recursos antes de abrir o próximo programa.
+    time.sleep(1.0)
+
+    print("[TRANSIÇÃO] Disparando script de IA: SalaResgate.py...\n")
+
+    # Executa o próximo estágio do robô usando o mesmo interpretador Python.
+    subprocess.run([sys.executable, "SalaResgate.py"])
+
+    # Quando o SalaResgate.py terminar, encerramos este programa.
+    sys.exit()
+
+
+# ==============================================================================
+# SEGUIDOR DE LINHA
+# ==============================================================================
+
+class SeguidorLinha:
+
+    def __init__(self, largura_frame, altura_frame):
+        """
+        Inicializa todos os parâmetros utilizados pelo sistema de visão.
+
+        Aqui ficam os filtros de tamanho, as cores que serão procuradas e
+        algumas informações usadas para deixar a detecção mais estável.
+        """
+        self.largura = largura_frame
+        self.altura = altura_frame
+
+        # Valores usados para evitar que pequenos ruídos da imagem sejam
+        # interpretados como marcações reais da pista.
+        self.AREA_MINIMA_VERDE = 600
+        self.ZONA_MORTA_RETA = 15
+
+        # Faixa de cor verde usada para encontrar as marcações laterais.
+        self.LOWER_GREEN = np.array([40, 80, 70])
+        self.UPPER_GREEN = np.array([80, 255, 255])
+
+        # Faixa de HSV usada para procurar a fita prata.
+        # Os limites foram escolhidos para tentar diferenciar a prata de
+        # superfícies brancas muito brilhantes da pista.
+        self.LOWER_SILVER = np.array([0, 5, 80])
+        self.UPPER_SILVER = np.array([180, 45, 185])
+
+        # Guardamos algumas posições anteriores da linha para suavizar
+        # pequenas oscilações causadas pela câmera.
+        self.buffer_cx = []
+        self.cx_anterior = largura_frame // 2
+
+        # Histórico dos últimos estados detectados. Ele será usado para
+        # escolher o estado mais frequente e evitar mudanças muito rápidas.
+        self.historico = ["PERDIDO"] * 3
+
+
+    def atualizar_historico(self, status):
+        """
+        Guarda o estado mais recente da pista.
+
+        Mantemos somente os três últimos estados. Isso funciona como um
+        pequeno filtro contra detecções isoladas que poderiam fazer o robô
+        mudar de comportamento por apenas um frame.
+        """
+        self.historico.append(status)
+
+        while len(self.historico) > 3:
+            self.historico.pop(0)
+
+
+    def obter_status_votado(self):
+        """
+        Escolhe o estado que apareceu mais vezes nos últimos frames.
+
+        Em vez de confiar cegamente na imagem atual, usamos uma votação simples.
+        Isso ajuda a deixar a tomada de decisão mais estável.
+        """
+        return Counter(self.historico).most_common(1)[0][0]
+
+
+    def enviar_comando_pista(self, arduino, status, desvio):
+        """
+        Converte o que a câmera identificou em um comando para o Arduino.
+
+        Quando existe uma linha, enviamos o desvio em pixels para que o Arduino
+        possa decidir como corrigir o movimento. Para situações especiais,
+        como verde, GAP ou vermelho, usamos comandos específicos.
+        """
+        if status == "LINHA":
+
+            # Se o desvio for pequeno, consideramos o robô alinhado.
+            if abs(desvio) < self.ZONA_MORTA_RETA:
+                desvio_envio = 0
+
+                print(
+                    f"[COMANDO] Alinhado! Desvio real: {desvio}px | "
+                    f"Enviando Linha Reta: S,0"
+                )
+
+            else:
+                desvio_envio = desvio
+
+                print(
+                    f"[COMANDO] Seguindo Linha. Desvio: {desvio}px | "
+                    f"Enviando: S,{desvio_envio}"
+                )
+
+            enviar_serial(
+                arduino,
+                f"S,{desvio_envio}\n".encode("utf-8")
+            )
+
+            return
+
+        # Comandos usados para situações especiais encontradas na pista.
+        tabela = {
+            "GAP": b"G\n",
+            "PERDIDO": b"P\n",
+            "VERDE_ESQ": b"E\n",
+            "VERDE_DIR": b"D\n",
+            "BECO": b"B\n",
+            "INTERSECAO": b"I\n",
+            "VERMELHO": b"V\n"
+        }
+
+        if status in tabela:
+            print(
+                f"[COMANDO] Ação Especial: {status} -> "
+                f"Enviando Serial: {tabela[status].decode().strip()}"
+            )
+
+            enviar_serial(arduino, tabela[status])
+
+
+    def detectar_linha(self, frame):
+        """
+        Procura a linha principal da pista na parte inferior da imagem.
+
+        A câmera primeiro recorta somente uma região onde a linha é mais
+        importante para o robô. Depois transformamos a imagem, filtramos
+        possíveis candidatos e encontramos o centro da maior região válida.
+
+        O resultado é um valor de desvio em pixels: valores negativos indicam
+        que a linha está para um lado e positivos para o outro.
+        """
+        h, w, _ = frame.shape
+
+        # A região inferior é a mais útil para saber para onde o robô deve ir.
+        roi = frame[int(h * 0.78):int(h * 0.96), :]
+
+        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+
+        # Retiramos o verde da região para que ele não seja confundido com
+        # uma parte da linha.
+        mask_verde = cv2.inRange(
+            hsv,
+            self.LOWER_GREEN,
+            self.UPPER_GREEN
+        )
+
+        gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+        blur = cv2.GaussianBlur(gray, (5, 5), 0)
+
+        # Procuramos regiões escuras que possam representar a linha.
+        _, mask_preta = cv2.threshold(
+            blur,
+            0,
+            255,
+            cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU
+        )
+
+        mask_preta[mask_verde > 0] = 0
+
+        contornos, _ = cv2.findContours(
+            mask_preta,
+            cv2.RETR_EXTERNAL,
+            cv2.CHAIN_APPROX_SIMPLE
+        )
+
+        if not contornos:
+            return False, 0
+
+        candidatos = []
+
+        # Eliminamos regiões muito pequenas ou que não apresentam o brilho
+        # esperado para a linha.
+        for contorno in contornos:
+            if cv2.contourArea(contorno) < 250:
+                continue
+
+            mask = np.zeros(gray.shape, dtype=np.uint8)
+
+            cv2.drawContours(
+                mask,
+                [contorno],
+                -1,
+                255,
+                -1
+            )
+
+            brilho = cv2.mean(gray, mask=mask)[0]
+
+            if brilho < 85:
+                candidatos.append(contorno)
+
+        if not candidatos:
+            return False, 0
+
+        # Entre os candidatos, usamos o maior como a linha principal.
+        maior = max(candidatos, key=cv2.contourArea)
+
+        momentos = cv2.moments(maior)
+
+        if momentos["m00"] == 0:
+            return False, 0
+
+        # Calculamos a posição horizontal do centro da linha.
+        cx = int(momentos["m10"] / momentos["m00"])
+
+        # Suavizamos a posição usando os últimos valores para evitar que
+        # pequenas oscilações da imagem façam o robô corrigir demais.
+        if len(self.buffer_cx) == 0 or abs(cx - self.cx_anterior) < 180:
+            self.buffer_cx.append(cx)
+
+            if len(self.buffer_cx) > 3:
+                self.buffer_cx.pop(0)
+
+            cx = sum(self.buffer_cx) // len(self.buffer_cx)
+            self.cx_anterior = cx
+
+        centro = w // 2
+        desvio = cx - centro
+
+        print(
+            f"[DETECÇÃO] Linha ativa detectada na base. "
+            f"Desvio: {desvio}px"
+        )
+
+        return True, desvio
+
+
+    def detectar_gap(self, frame, linha_ativa):
+        """
+        Procura um GAP quando a linha principal não está sendo encontrada.
+
+        A ideia é verificar uma região mais à frente da câmera. Se houver uma
+        linha nessa área, mas nenhuma linha estiver sendo encontrada na região
+        usada para o controle imediato, interpretamos isso como um GAP.
+        """
+        if linha_ativa:
+            return False
+
+        h, w, _ = frame.shape
+        centro = w // 2
+
+        roi = frame[
+            int(h * 0.15):int(h * 0.45),
+            max(0, centro - 60):min(w, centro + 60)
+        ]
+
+        gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+        blur = cv2.GaussianBlur(gray, (5, 5), 0)
+
+        _, mask = cv2.threshold(
+            blur,
+            70,
+            255,
+            cv2.THRESH_BINARY_INV
+        )
+
+        contornos, _ = cv2.findContours(
+            mask,
+            cv2.RETR_EXTERNAL,
+            cv2.CHAIN_APPROX_SIMPLE
+        )
+
+        for c in contornos:
+            area = cv2.contourArea(c)
+
+            if area > 250:
+                print(
+                    f"[DETECÇÃO] GAP Confirmado! Sem linha próxima, "
+                    f"mas linha detectada adiante (Área: {area:.1f}px)"
+                )
+                return True
+
+        return False
+
+
+    def detectar_verdes(self, frame):
+        """
+        Procura as marcações verdes dos lados da pista.
+
+        A posição do contorno verde em relação à última posição conhecida da
+        linha ajuda a decidir se a marcação está à esquerda ou à direita.
+        Também aplicamos filtros para ignorar pequenos ruídos e as bordas da
+        imagem.
+        """
+        h, w, _ = frame.shape
+
+        roi = frame[int(h * 0.40):int(h * 0.95), :]
+
+        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+
+        mask = cv2.inRange(
+            hsv,
+            self.LOWER_GREEN,
+            self.UPPER_GREEN
+        )
+
+        # Ignoramos uma pequena faixa nas extremidades da imagem.
+        mask[:, :30] = 0
+        mask[:, w - 30:] = 0
+
+        # Esses filtros ajudam a limpar pequenos pontos e preencher regiões
+        # verdes que ficaram quebradas na imagem.
+        kernel1 = np.ones((3, 3), np.uint8)
+        kernel2 = np.ones((5, 5), np.uint8)
+
+        mask = cv2.morphologyEx(
+            mask,
+            cv2.MORPH_OPEN,
+            kernel1
+        )
+
+        mask = cv2.morphologyEx(
+            mask,
+            cv2.MORPH_CLOSE,
+            kernel2
+        )
+
+        contornos, _ = cv2.findContours(
+            mask,
+            cv2.RETR_EXTERNAL,
+            cv2.CHAIN_APPROX_SIMPLE
+        )
+
+        verde_esq, verde_dir = False, False
+
+        for contorno in contornos:
+
+            if cv2.contourArea(contorno) < self.AREA_MINIMA_VERDE:
+                continue
+
+            momentos = cv2.moments(contorno)
+
+            if momentos["m00"] == 0:
+                continue
+
+            cx = int(momentos["m10"] / momentos["m00"])
+
+            # Ignoramos uma região verde muito distante da posição atual
+            # da linha, pois provavelmente é apenas um ruído ou marcação
+            # que não interessa naquele momento.
+            if abs(cx - self.cx_anterior) > 280:
+                continue
+
+            if cx < self.cx_anterior:
+                verde_esq = True
+            else:
+                verde_dir = True
+
+        return verde_esq, verde_dir
+
+
+    def detectar_intersecao_falsa(self, frame):
+        """
+        Procura uma faixa horizontal larga que possa representar uma
+        interseção da pista.
+
+        O formato do contorno é analisado para diferenciar uma faixa
+        realmente horizontal de pequenos objetos ou ruídos.
+        """
+        h, w, _ = frame.shape
+
+        roi = frame[int(h * 0.50):int(h * 0.70), :]
+
+        gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+        blur = cv2.GaussianBlur(gray, (5, 5), 0)
+
+        _, mask = cv2.threshold(
+            blur,
+            70,
+            255,
+            cv2.THRESH_BINARY_INV
+        )
+
+        contornos, _ = cv2.findContours(
+            mask,
+            cv2.RETR_EXTERNAL,
+            cv2.CHAIN_APPROX_SIMPLE
+        )
+
+        for c in contornos:
+
+            if cv2.contourArea(c) < 350:
+                continue
+
+            x, y, largura, altura = cv2.boundingRect(c)
+
+            # Uma interseção esperada deve ser muito mais larga do que alta.
+            e_horizontal = largura > (altura * 2.5)
+            e_larga_suficiente = largura > int(w * 0.40)
+
+            if e_horizontal and e_larga_suficiente:
+                print(
+                    f"[DETECÇÃO] Interseção Horizontal Confirmada! "
+                    f"L: {largura}px | A: {altura}px"
+                )
+                return True
+
+        return False
+
+
+    def detectar_linha_vermelha(self, frame):
+        """
+        Verifica se a linha vermelha de parada apareceu na parte inferior
+        da imagem.
+
+        Como o vermelho pode aparecer em duas regiões diferentes do HSV,
+        utilizamos duas máscaras e depois juntamos os resultados.
+        """
+        h, _, _ = frame.shape
+
+        roi = frame[int(h * 0.93):, :]
+
+        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+
+        mask1 = cv2.inRange(
+            hsv,
+            np.array([0, 150, 100]),
+            np.array([10, 255, 255])
+        )
+
+        mask2 = cv2.inRange(
+            hsv,
+            np.array([165, 150, 100]),
+            np.array([180, 255, 255])
+        )
+
+        mask = cv2.add(mask1, mask2)
+
+        # Se houver uma quantidade suficiente de pixels vermelhos,
+        # consideramos que a linha de parada foi encontrada.
+        if cv2.countNonZero(mask) > 1000:
+            print("[DETECÇÃO] Linha Vermelha de Parada!")
+            return True
+
+        return False
+
+
+    def detectar_linha_prata(self, frame):
+        """
+        Procura a linha prata que marca a transição para a próxima etapa.
+
+        Essa detecção é diferente das outras porque não precisamos saber
+        exatamente onde está o centro da linha. O que interessa aqui é saber
+        se existe uma quantidade grande de pixels com aparência de prata na
+        parte inferior da imagem.
+        """
+        h, _, _ = frame.shape
+
+        hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+
+        mask = cv2.inRange(
+            hsv,
+            self.LOWER_SILVER,
+            self.UPPER_SILVER
+        )
+
+        # Remove pequenos ruídos da máscara.
+        kernel = np.ones((5, 5), np.uint8)
+
+        mask = cv2.morphologyEx(
+            mask,
+            cv2.MORPH_OPEN,
+            kernel
+        )
+
+        pixels = cv2.countNonZero(
+            mask[int(h * 0.75):, :]
+        )
+
+        return pixels > 12000
+
+
+    def processar(self, frame):
+        """
+        Junta todas as detecções e decide qual é o estado atual da pista.
+
+        A prioridade das condições é importante: primeiro verificamos a linha,
+        depois as marcações verdes, interseção e GAP. A linha vermelha é
+        verificada por último porque deve assumir prioridade quando encontrada.
+
+        Depois de descobrir o estado atual, usamos o histórico para evitar que
+        uma detecção isolada altere imediatamente o comportamento do robô.
+        """
+        linha, desvio = self.detectar_linha(frame)
+
+        status = "PERDIDO"
+
+        if linha:
+            status = "LINHA"
+
+        verde_esq, verde_dir = self.detectar_verdes(frame)
+
+        if verde_esq and verde_dir:
+            status = "BECO"
+
+        elif verde_esq:
+            status = "VERDE_ESQ"
+
+        elif verde_dir:
+            status = "VERDE_DIR"
+
+        elif self.detectar_intersecao_falsa(frame):
+            status = "INTERSECAO"
+
+        elif self.detectar_gap(frame, linha_ativa=linha):
+            status = "GAP"
+
+        if self.detectar_linha_vermelha(frame):
+            status = "VERMELHO"
+
+        # Atualizamos o histórico e pegamos o estado mais votado.
+        self.atualizar_historico(status)
+        status_final = self.obter_status_votado()
+
+        print(
+            f"[PROCESSADOR] Instantâneo: {status} | "
+            f"Votado (Filtro): {status_final}"
+        )
+        print("-" * 60)
+
+        return status_final, desvio
+
+
+# ==============================================================================
+# PROGRAMA PRINCIPAL
+# ==============================================================================
+
+def main():
+    """
+    É aqui que todo o sistema começa a funcionar.
+
+    Primeiro conectamos o Arduino e a câmera, depois iniciamos o ffplay.
+    A partir daí, o programa entra em um loop contínuo: captura um frame,
+    analisa a pista, envia o comando correspondente ao Arduino e mostra
+    na tela o que foi detectado.
+
+    O loop continua até a linha prata ser confirmada. Nesse momento, todos
+    os recursos são liberados e o programa SalaResgate.py assume o controle.
+    """
+    arduino = conectar_serial()
+
+    camera_compartilhada = abrir_webcam_unica()
+
+    seguidor = SeguidorLinha(
+        LARGURA_FRAME,
+        ALTURA_FRAME
+    )
+
+
+    # ==========================================================================
+    # INICIALIZAÇÃO DO FFPLAY
+    # ==========================================================================
+    # O OpenCV faz a análise da imagem, mas o ffplay fica responsável por
+    # mostrar o vídeo no monitor. Os frames são enviados diretamente para ele
+    # através do stdin.
+    try:
+        comando_ffplay = [
+            "ffplay",
+            "-f", "rawvideo",
+            "-pixel_format", "bgr24",
+            "-video_size", f"{LARGURA_FRAME}x{ALTURA_FRAME}",
+            "-framerate", "30",
+            "-i", "pipe:0",
+            "-loglevel", "quiet",
+            "-sn",
+            "-noborder"
+        ]
+
+        ffplay_proc = subprocess.Popen(
+            comando_ffplay,
+            stdin=subprocess.PIPE
+        )
+
+        print("[MONITOR] Transmissão FFmpeg/ffplay iniciada no monitor!")
+
+    except Exception as e:
+        print(f"[AVISO] Não foi possível iniciar o ffplay: {e}")
+        ffplay_proc = None
+
+
+    # Conta quantos frames seguidos confirmaram a presença da linha prata.
+    frames_prata_detectados = 0
+
+
+    # ==========================================================================
+    # LOOP DE EXECUÇÃO
+    # ==========================================================================
+    # O robô fica nesse loop durante todo o percurso. A cada repetição,
+    # uma nova imagem é capturada e analisada.
+    while True:
+
+        # Se a câmera tiver sido perdida, tentamos abri-la novamente.
+        if camera_compartilhada is None:
+            print("Tentando reconectar câmera...")
+            time.sleep(1)
+
+            camera_compartilhada = abrir_webcam_unica()
+            continue
+
+        try:
+            ret, frame = camera_compartilhada.read()
+
+        except:
+            ret = False
+
+        # Se a leitura falhar, marcamos a câmera como indisponível para que
+        # a próxima volta do loop tente reconectá-la.
+        if not ret or frame is None:
+            print("Falha ao ler frame da câmera.")
+            camera_compartilhada = None
+            continue
+
+
+        # Garantimos que todos os frames tenham o mesmo tamanho.
+        frame = cv2.resize(
+            frame,
+            (LARGURA_FRAME, ALTURA_FRAME)
+        )
+
+
+        # Analisa a imagem e descobre o que está acontecendo na pista.
+        status, desvio = seguidor.processar(frame)
+
+        # Converte a detecção em um comando que será enviado ao Arduino.
+        seguidor.enviar_comando_pista(
+            arduino,
+            status,
+            desvio
+        )
+
+
+        # ==========================================================================
+        # EXIBIÇÃO DO VÍDEO NO MONITOR
+        # ==========================================================================
+        # Antes de enviar a imagem para o ffplay, colocamos algumas informações
+        # por cima dela. Isso facilita acompanhar o funcionamento do sistema
+        # durante os testes.
+        if ffplay_proc is not None:
+
+            frame_tela = frame.copy()
+
+            # Linha vermelha indicando exatamente o centro da imagem.
+            cv2.line(
+                frame_tela,
+                (320, 0),
+                (320, 480),
+                (0, 0, 255),
+                1
+            )
+
+            # Quando a linha está sendo seguida, mostramos uma bolinha verde
+            # indicando onde o sistema acredita que ela está.
+            if status == "LINHA":
+                cv2.circle(
+                    frame_tela,
+                    (320 + desvio, 400),
+                    12,
+                    (0, 255, 0),
+                    -1
+                )
+
+            # Mostramos na tela o estado atual e o desvio calculado.
+            cv2.putText(
+                frame_tela,
+                f"Status: {status}",
+                (20, 50),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                1.0,
+                (255, 255, 255),
+                2
+            )
+
+            cv2.putText(
+                frame_tela,
+                f"Desvio: {desvio}px",
+                (20, 90),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.8,
+                (200, 200, 200),
+                2
+            )
+
+
+            # Envia o frame já com as informações para o ffplay.
+            try:
+                ffplay_proc.stdin.write(
+                    frame_tela.tobytes()
+                )
+
+                ffplay_proc.stdin.flush()
+
+            except Exception as e:
+                print(
+                    f"[AVISO] Erro de transmissão no ffplay: {e}"
+                )
+
+                ffplay_proc = None
+
+
+        # ==========================================================================
+        # VERIFICAÇÃO DA LINHA PRATA
+        # ==========================================================================
+        # A linha prata só é procurada enquanto o robô está em estados normais
+        # do percurso. Se ela aparecer, precisamos ter algumas confirmações
+        # seguidas antes de trocar para o programa de resgate.
+        if status in ["LINHA", "GAP", "PERDIDO"]:
+
+            if seguidor.detectar_linha_prata(frame):
+
+                frames_prata_detectados += 1
+
+                print(
+                    f"[ATENÇÃO] Linha Prata detectada! "
+                    f"Confirmações: "
+                    f"{frames_prata_detectados}/"
+                    f"{LIMITE_CONFIRMACAO_PRATA}"
+                )
+
+            else:
+                # Se a prata desaparecer, diminuímos a contagem aos poucos
+                # em vez de simplesmente zerá-la.
+                frames_prata_detectados = max(
+                    0,
+                    frames_prata_detectados - 1
+                )
+
+
+            # Só mudamos de programa depois que a detecção foi confirmada
+            # pelo número mínimo de frames definido no início.
+            if frames_prata_detectados >= LIMITE_CONFIRMACAO_PRATA:
+
+                print(
+                    "[MUDANÇA DE ESTADO] Prata confirmada! "
+                    "Chaveando para o Resgate..."
+                )
+
+                # Avisamos o Arduino que a etapa do seguidor terminou.
+                enviar_serial(
+                    arduino,
+                    b'a\n'
+                )
+
+                time.sleep(0.5)
+
+                # Libera os recursos e inicia a próxima etapa.
+                transicionar_para_resgate(
+                    camera_compartilhada,
+                    arduino,
+                    ffplay_proc
+                )
+
+
+        # Pequena pausa para evitar que o loop rode de forma desnecessariamente
+        # agressiva e consuma recursos demais do Raspberry Pi.
+        time.sleep(0.005)
+
+
+    # ==========================================================================
+    # ENCERRAMENTO
+    # ==========================================================================
+    # Essas linhas funcionam como uma limpeza final dos recursos utilizados.
+    # Na prática, a transição para o SalaResgate.py normalmente encerra o
+    # programa antes de chegar aqui.
+    if camera_compartilhada is not None:
+        camera_compartilhada.release()
+
+    if arduino is not None:
+        arduino.close()
+
+    if ffplay_proc is not None:
+        try:
+            ffplay_proc.stdin.close()
+            ffplay_proc.terminate()
+
+        except:
+            pass
+
+
+# Quando este arquivo é executado diretamente, iniciamos o programa principal.
+if __name__ == "__main__":
+    main()
